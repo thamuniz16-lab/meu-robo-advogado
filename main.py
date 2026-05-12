@@ -1,40 +1,46 @@
 import os
+import requests
 from fastapi import FastAPI, Request, Response
 from anthropic import Anthropic
 
 app = FastAPI()
 
-# Configurações (O Render vai ler isso das "Environment Variables")
+# Configurações lidas das Variáveis de Ambiente do Render
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
-VERIFY_TOKEN = "advogado123" # Você vai usar essa mesma senha no painel do Facebook
+WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN")
+PHONE_NUMBER_ID = "1100661626466129" # Seu ID de teste
+VERIFY_TOKEN = "advogado123" # O que você digitou no Facebook
+
+# IDs do Agente Claude
 AGENT_ID = "agent_01FXYaJSzjRrMGRLvpTcVNzC"
 ENV_ID = "env_01VFXk8VRmZxrB2NLCXfvuuo"
 
 client = Anthropic(api_key=ANTHROPIC_API_KEY)
 
-# 1. ESSE PONTO É PARA O FACEBOOK VALIDAR SEU SITE
+# Validação do Webhook (Aperto de mão com a Meta)
 @app.get("/webhook")
-async def validate_facebook(request: Request):
+async def validate(request: Request):
     params = request.query_params
     if params.get("hub.mode") == "subscribe" and params.get("hub.verify_token") == VERIFY_TOKEN:
         return Response(content=params.get("hub.challenge"))
-    return "Token de validação incorreto", 403
+    return Response(content="Token Inválido", status_code=403)
 
-# 2. ESSE PONTO RECEBE AS MENSAGENS DO WHATSAPP
+# Recebimento e Resposta de Mensagens
 @app.post("/webhook")
-async def receive_whatsapp_message(request: Request):
+async def handle_whatsapp(request: Request):
     body = await request.json()
     
-    # Tenta extrair a mensagem do usuário (estrutura padrão da Meta)
     try:
-        messages = body['entry'][0]['changes'][0]['value'].get('messages')
-        if not messages:
+        # Extrai dados da mensagem recebida
+        entry = body['entry'][0]['changes'][0]['value']
+        if 'messages' not in entry:
             return {"status": "ignorado"}
-        
-        user_phone = messages[0]['from']
-        user_text = messages[0]['text']['body']
-        
-        # PERGUNTA AO CLAUDE (Seu agente jurídico)
+            
+        message = entry['messages'][0]
+        user_phone = message['from']
+        user_text = message['text']['body']
+
+        # 1. Envia para o Agente Claude
         session = client.beta.sessions.create(
             agent={"type": "agent", "id": AGENT_ID},
             environment_id=ENV_ID,
@@ -49,7 +55,6 @@ async def receive_whatsapp_message(request: Request):
                     "content": [{"type": "text", "text": user_text}],
                 }],
             )
-
             for event in stream:
                 if event.type == "agent.message":
                     for block in event.content:
@@ -57,11 +62,22 @@ async def receive_whatsapp_message(request: Request):
                 elif event.type == "session.status_idle":
                     break
 
-        # AQUI VOCÊ ADICIONARIA A FUNÇÃO PARA ENVIAR DE VOLTA AO WHATSAPP
-        print(f"Resposta para {user_phone}: {full_response}")
+        # 2. Envia Resposta de volta para o WhatsApp
+        whatsapp_url = f"https://graph.facebook.com/v20.0/{PHONE_NUMBER_ID}/messages"
+        headers = {
+            "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+            "Content-Type": "application/json"
+        }
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": user_phone,
+            "type": "text",
+            "text": {"body": full_response}
+        }
         
+        requests.post(whatsapp_url, json=payload, headers=headers)
         return {"status": "sucesso"}
 
     except Exception as e:
-        print(f"Erro ao processar: {e}")
+        print(f"Erro no processamento: {e}")
         return {"status": "erro"}, 500
